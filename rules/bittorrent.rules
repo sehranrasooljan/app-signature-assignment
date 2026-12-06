@@ -1,0 +1,221 @@
+# =====================================================================
+#  BitTorrent application-control rules (v4: + MSE-shape 010-013, learned peers 014/015, web seed 016/017, "identify always, enforce by dataset")
+#  Client: qBittorrent 5.3.0 (libtorrent-rasterbar), Windows VM 10.10.10.2 behind Kali
+#  Built from: torrent/bt_baseline.pcap (Debian 13.8 netinst, 2 min transfer)
+#  Same architecture as anydesk.rules:
+#    IDENTIFY rules  -> alert + flowbit appctrl.bittorrent
+#    MONITOR rules   -> "[MONITOR] ALLOWED" (1 per host per 60 s) when enforcement is off
+#    ENFORCE rules   -> drop tagged flows if ip.src is in dataset bittorrent_enforce
+#      enforce ON : suricatasc -c "dataset-add bittorrent_enforce ip 10.10.10.2"
+#      enforce OFF: suricatasc -c "dataset-remove bittorrent_enforce ip 10.10.10.2"
+#  Own dataset "bittorrent_enforce" (file bittorrent/rules/bittorrent_enforce.lst), separate from AnyDesk's
+#  "anydesk_enforce". That gives a per-application policy per host (block BitTorrent,
+#  allow AnyDesk, or both). It is also required: Suricata resolves a dataset's load
+#  path relative to the RULE FILE's folder, and refuses one dataset name loaded from
+#  two different paths ("load mismatch", seen on 4 Dec).
+#  SIDs: 200000001-200000099
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# 200000001  Peer-wire handshake over TCP (plain, unencrypted)
+# Matches: payload starts with 0x13 + "BitTorrent protocol" (the 20-byte protocol
+#          string of BEP 3). Next come 8 reserved bytes, the 20-byte info-hash and the
+#          20-byte peer ID (seen: "-qB5300-..." = qBittorrent 5.3.0).
+#          Baseline: 134 plain connections, e.g. frames 101424, 102227.
+# Why it identifies BitTorrent: the protocol names itself at byte 0. No other
+#          mainstream protocol starts with this string.
+# FP cost: very low. Misses: MSE-encrypted connections (see 200000020 notes).
+# Timing: first data packet of the connection, so it can PREVENT.
+# ---------------------------------------------------------------------
+alert tcp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] peer wire TCP - handshake 'BitTorrent protocol' - flow tagged"; flow:established; content:"|13|BitTorrent protocol"; depth:20; fast_pattern; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_peer,track ip_pair,expire 3600; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route peer-tcp, indicator handshake; classtype:policy-violation; sid:200000001; rev:2;)
+
+# ---------------------------------------------------------------------
+# 200000002  Peer-wire handshake inside uTP (BitTorrent over UDP)
+# Matches: uTP DATA packet (first byte 0x01 = type ST_DATA, version 1) whose payload,
+#          after the 20-byte uTP header, starts with the BitTorrent handshake.
+#          Baseline: uTP from local port 28384 carried 25 MB / 17 MB / 10 MB flows.
+# Why: uTP header + BT handshake together. The header alone (1 byte) would be too weak.
+# FP cost: very low (needs the handshake string). Misses: encrypted uTP.
+# Timing: first data packet of the uTP connection (after the SYN), so it can PREVENT.
+# ---------------------------------------------------------------------
+alert udp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] uTP over UDP - handshake inside uTP DATA - flow tagged"; content:"|01|"; depth:1; content:"|13|BitTorrent protocol"; offset:20; depth:20; fast_pattern; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_peer,track ip_pair,expire 3600; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route utp, indicator utp-handshake; classtype:policy-violation; sid:200000002; rev:2;)
+
+# ---------------------------------------------------------------------
+# 200000003  DHT query (Mainline DHT, BEP 5)
+# Matches: bencoded dict starting "d1:ad2:id20:" (arguments with a 20-byte node id)
+#          and ending with "1:y1:qe" (message type = query): ping, find_node,
+#          get_peers, announce_peer. Seen: "...1:q9:find_node...1:v4:LT...1:y1:qe"
+#          (LT = libtorrent).
+# Why: this bencode layout is unique to BitTorrent DHT. It's how the client finds
+#          peers WITHOUT a tracker. In the baseline the tracker never answered, so DHT
+#          (+PeX/LSD) supplied all peers.
+# FP cost: very low.
+# Timing: each query is its own UDP flow (new node), identified by content every time.
+# ---------------------------------------------------------------------
+alert udp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] DHT query - bencode d1:ad2:id20: ... 1:y1:q - flow tagged"; content:"d1:ad2:id20:"; depth:12; fast_pattern; content:"1:y1:q"; distance:20; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_peer,track ip_pair,expire 3600; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route dht, indicator bencode-query; classtype:policy-violation; sid:200000003; rev:2;)
+
+# ---------------------------------------------------------------------
+# 200000004  DHT response
+# Matches: bencoded response dict containing "1:rd2:id20:" and "1:y1:r".
+#          Seen: "d2:ip6:....1:rd2:id20:...5:nodes..." (frame 2).
+# Why / FP cost: as 200000003.
+# ---------------------------------------------------------------------
+alert udp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] DHT response - bencode 1:rd2:id20: ... 1:y1:r - flow tagged"; content:"d"; depth:1; content:"1:rd2:id20:"; within:64; fast_pattern; content:"1:y1:r"; distance:20; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_peer,track ip_pair,expire 3600; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route dht, indicator bencode-response; classtype:policy-violation; sid:200000004; rev:2;)
+
+# ---------------------------------------------------------------------
+# 200000005  Local Service Discovery (BEP 14)
+# Matches: "BT-SEARCH * HTTP/1.1" multicast to 239.192.152.143:6771 / [ff15::efc0:988f]:6771,
+#          carrying "Infohash:". Seen: frames 522, 1275.
+# Why: unique request line. Finds peers on the LAN.
+# FP cost: very low.
+# ---------------------------------------------------------------------
+alert udp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] LSD - BT-SEARCH multicast - flow tagged"; content:"BT-SEARCH * HTTP/1.1"; depth:20; fast_pattern; content:"Infohash:"; nocase; distance:0; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_peer,track ip_pair,expire 3600; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route lsd, indicator bt-search; classtype:policy-violation; sid:200000005; rev:2;)
+
+# ---------------------------------------------------------------------
+# 200000006  HTTP tracker announce
+# Matches: HTTP request URI containing both "info_hash=" and "peer_id=" (BEP 3 announce).
+#          Suricata detects HTTP on ANY port (Debian's tracker uses 6969).
+# Why: these two parameters together are the announce protocol.
+# FP cost: low.
+# STATUS: NOT YET SEEN. In the baseline, bttracker.debian.org (130.239.18.158:6969)
+#         got only SYNs with no answer (qBittorrent showed "Other error").
+#         Must be verified in test T5.
+# ---------------------------------------------------------------------
+alert http any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] HTTP tracker announce - info_hash + peer_id - flow tagged"; flow:established,to_server; http.uri; content:"info_hash="; fast_pattern; content:"peer_id="; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route tracker-http, indicator announce-uri; classtype:policy-violation; sid:200000006; rev:2;)
+
+# ---------------------------------------------------------------------
+# 200000007  UDP tracker connect request (BEP 15)
+# Matches: 16-byte packet starting with the protocol magic 0x0000041727101980 and
+#          action 0 (connect).
+# Why: fixed magic number defined by BEP 15.
+# FP cost: very low.
+# STATUS: NOT YET SEEN (the Debian torrent only lists an HTTP tracker). Verify in T5.
+# ---------------------------------------------------------------------
+alert udp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] UDP tracker connect - magic 0x41727101980 - flow tagged"; dsize:16; content:"|00 00 04 17 27 10 19 80 00 00 00 00|"; depth:12; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route tracker-udp, indicator bep15-magic; classtype:policy-violation; sid:200000007; rev:2;)
+
+# ---------------------------------------------------------------------
+# ENCRYPTED ROUTE (MSE/PE): live finding, 4 Dec 11:49-12:02
+# With enforcement ON, rules 1-5 dropped every plain route (14,288 drops) and the
+# download stalled for about 3 minutes (11:54: 932 bytes in 15 s). Then qBittorrent
+# SWITCHED ROUTE: it re-dialled its 491 known peers with MSE/PE encryption. At 12:01,
+# 104 MB in 15 s flowed as TCP "data" with random-looking payloads
+# (bittorrent/pcaps/bt_03_leak_encrypted_during_enforce.pcap).
+#
+# v2 (rejected): "any TCP whose protocol is unknown, from a BitTorrent host". Too broad:
+# it would also cut that host's unknown-protocol game/VPN traffic.
+#
+# v3 = THREE conditions, all required:
+#   (1) HOST: the host was seen sending PLAIN BitTorrent (rules 1-7 set xbit
+#       appctrl.bt_host on the sender, track ip_src, expire 1 h).
+#   (2) SHAPE: the connection opens with the MSE key exchange (BEP-less spec, see
+#       jwodder.github.io/kbits/posts/bt-encrypt/): the initiator's first data packet =
+#       96-byte DH key + 0-512 random pad = 96-608 bytes, and the responder's first data
+#       packet is the same size range. Both are random (high Shannon entropy).
+#   (3) NOT another known protocol: not TLS (0x16 0x03), not plain BitTorrent.
+# Measured (scratch script mse_shape.py): bt_01 baseline had 18 non-TLS/non-BT TCP streams.
+# 11 had the full shape (both 96-608); 7 got no reply (failed dials). First-packet entropy
+# was >= 6.57 on all of them. The AnyDesk/Windows captures (normal traffic) had 0 such streams.
+# FP cost: a host that ALSO uses BitTorrent AND opens an obfuscated protocol with the same
+# handshake shape (e.g. Tor obfs4 bridges, some obfuscating proxies). Hosts never seen
+# doing plain BitTorrent are never affected. TLS/QUIC/SSH/HTTP never match (2)/(3).
+# 'First message' is expressed as stream_size:<side>,<,610 (that side has sent at most 609 bytes in total).
+# flow.pkts_toclient:<5 was tried first and never matched the reply (tested 4 Dec), so it was replaced.
+# Rules 012/013 log once per flow (flowbits:isnotset) instead of once per packet.
+# Timing: it fires on the initiator's 2nd data packet, so the encrypted handshake can't
+# finish and no file data flows. Rule 200000012 has no enforce condition, so a flow is
+# tagged in monitor mode too, and an encrypted transfer that was running before
+# enforcement is cut as soon as enforcement starts (R5).
+# ---------------------------------------------------------------------
+alert tcp any any -> any any (msg:"APPCTRL BitTorrent MSE step 1 - initiator sent 96-608 random bytes"; flow:established,to_server; stream_size:client,<,610; dsize:96<>609; content:!"|16 03|"; depth:2; content:!"|13|BitTorrent protocol"; depth:20; entropy:value >5.8; flowbits:set,appctrl.bt_mse1; noalert; metadata:app bittorrent, stage identify-step; classtype:policy-violation; sid:200000010; rev:1;)
+alert tcp any any -> any any (msg:"APPCTRL BitTorrent MSE step 2 - responder replied 96-608 random bytes"; flow:established,to_client; stream_size:server,<,610; dsize:96<>609; entropy:value >5.8; flowbits:isset,appctrl.bt_mse1; flowbits:set,appctrl.bt_mse2; noalert; metadata:app bittorrent, stage identify-step; classtype:policy-violation; sid:200000011; rev:1;)
+alert tcp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] encrypted peer wire - MSE handshake shape + host seen doing BitTorrent - flow tagged"; flow:established; flowbits:isset,appctrl.bt_mse2; xbits:isset,appctrl.bt_host,track ip_src; flowbits:isnotset,appctrl.bittorrent; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_peer,track ip_pair,expire 3600; metadata:app bittorrent, stage identify, route peer-tcp-encrypted, indicator mse-shape+host-xbit; classtype:policy-violation; sid:200000012; rev:1;)
+
+# ---------------------------------------------------------------------
+# 200000013  uTP header (encrypted or not) on a host seen doing BitTorrent
+# Matches: UDP payload >= 20 bytes whose first byte is a valid uTP type/version
+#          (0x01 DATA, 0x11 FIN, 0x21 STATE, 0x31 RESET, 0x41 SYN) and whose second byte
+#          is a valid extension id (0-2), from a host with xbit appctrl.bt_host.
+# Why: uTP (BEP 29) is BitTorrent's own transport. MSE encrypts the data inside uTP, but
+#      the 20-byte uTP header stays in clear. The 2-byte pattern alone is weak, so it's
+#      only trusted on a host already proven to run BitTorrent.
+# FP cost: low (QUIC/DNS/STUN/WebRTC don't start with these byte pairs; needs the xbit).
+# ---------------------------------------------------------------------
+alert udp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] uTP header - on a host seen doing BitTorrent - flow tagged"; dsize:>19; pcre:"/^[\x01\x11\x21\x31\x41][\x00-\x02]/"; xbits:isset,appctrl.bt_host,track ip_src; flowbits:isnotset,appctrl.bittorrent; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_peer,track ip_pair,expire 3600; metadata:app bittorrent, stage identify, route utp-any, indicator utp-header+host-xbit; classtype:policy-violation; sid:200000013; rev:1;)
+
+# ---------------------------------------------------------------------
+# LEARNED PEERS (v4, 5 Dec): why
+# Live test with v3 enforcing (12:59:40 -> 13:24): the download resumed at ~6 MiB/s.
+# A 20 s full capture (bittorrent/pcaps/bt_05_leak_v3_full.pcap) showed two leaks:
+#   (a) VM:51176 <-> 84.143.129.40:64794: one TCP peer flow carrying 210 MB, app-layer
+#       "failed", ZERO alerts (its handshake didn't match the MSE shape).
+#       BUT that peer IP had 262 earlier BitTorrent alerts with this host.
+#   (b) a web seed (see 200000016).
+# Commercial firewalls handle (a) the same way: they learn peers from identified BitTorrent
+# traffic and treat later connections to them as BitTorrent (FortiGate keeps a BitTorrent
+# peer table, cleared with "diagnose ips share clear exp_bt"; Palo Alto denies bittorrent +
+# unknown-tcp/udp because encrypted BitTorrent shows up as unknown).
+#
+# How: every identified BitTorrent flow (1-5, 12, 13) marks the IP PAIR
+# (xbits track ip_pair, expires after 1 h). Then any TCP/UDP flow between the same two IPs
+# is BitTorrent too.
+# This is NOT a static destination-IP block: the list is learned at runtime from BitTorrent
+# that the rules themselves identified, it's per host pair (other hosts are unaffected),
+# it expires, and it only matters for hosts in bittorrent_enforce.
+# FP cost: if a BitTorrent peer IP is ALSO a server the same user needs (e.g. a seedbox in a
+# datacenter that also hosts a website, or a large CGNAT address), that host<->IP pair is
+# blocked for up to 1 hour while enforcement is on.
+# ---------------------------------------------------------------------
+alert tcp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] learned peer (TCP) - this IP pair already exchanged BitTorrent - flow tagged"; flow:established; xbits:isset,appctrl.bt_peer,track ip_pair; flowbits:isnotset,appctrl.bittorrent; flowbits:set,appctrl.bittorrent; metadata:app bittorrent, stage identify, route learned-peer-tcp, indicator ip-pair-xbit; classtype:policy-violation; sid:200000014; rev:1;)
+alert udp any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] learned peer (UDP) - this IP pair already exchanged BitTorrent - flow tagged"; xbits:isset,appctrl.bt_peer,track ip_pair; flowbits:isnotset,appctrl.bittorrent; flowbits:set,appctrl.bittorrent; metadata:app bittorrent, stage identify, route learned-peer-udp, indicator ip-pair-xbit; classtype:policy-violation; sid:200000015; rev:1;)
+
+# ---------------------------------------------------------------------
+# 200000016  Web seed over HTTPS (BEP 19 / "HTTP Sources"): libtorrent's own TLS client
+# Leak (b) above: 62 MB in 20 s over TLS to saimei.ftp.acc.umu.se (Debian's cdimage mirror).
+# qBittorrent fetches torrent pieces from the HTTP server listed in the .torrent.
+# Matches: JA4 t13d301100_1d37bd780c83_8e6e362c5eac (30 ciphers, 11 extensions, NO ALPN)
+#          on a host already seen doing BitTorrent.
+# Evidence: in the live eve.json this JA4 was used ONLY for cdimage.debian.org /
+#          saimei.ftp.acc.umu.se (25 hellos). It appears 0 times in the Windows captures.
+#          A browser that opened cdimage.debian.org at 11:44 used Edge's JA4
+#          t13d1516h2_..., so a user downloading the ISO in a browser is NOT blocked (R6).
+# FP cost: MEDIUM-LOW. It looks like a default OpenSSL client. Another OpenSSL app with no
+#          ALPN on the same BitTorrent host would match. The host gate keeps it narrow.
+# ---------------------------------------------------------------------
+alert tls any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] web seed over HTTPS - libtorrent TLS client (JA4) on a BitTorrent host - flow tagged"; flow:established,to_server; ja4.hash; content:"t13d301100_1d37bd780c83_8e6e362c5eac"; xbits:isset,appctrl.bt_host,track ip_src; flowbits:set,appctrl.bittorrent; metadata:app bittorrent, stage identify, route webseed-https, indicator ja4+host-xbit; classtype:policy-violation; sid:200000016; rev:1;)
+
+# ---------------------------------------------------------------------
+# 200000017  Plain-HTTP web seed / any HTTP request made by the BitTorrent client itself
+# Matches: HTTP User-Agent starting with a mainstream client name: qBittorrent/, Transmission/,
+#          uTorrent/, BitTorrent/, Deluge, libtorrent/ (clients name themselves in web-seed and
+#          HTTP-tracker requests). Covers the other clients the brief lists, not just ours.
+# FP cost: very low (the client names itself). Doesn't affect browsers.
+# STATUS: not yet seen on the wire (the Debian web seed used HTTPS).
+# ---------------------------------------------------------------------
+alert http any any -> any any (msg:"APPCTRL BitTorrent [IDENTIFY] HTTP request by a BitTorrent client (User-Agent) - flow tagged"; flow:established,to_server; http.user_agent; pcre:"/^(qBittorrent|Transmission|uTorrent|BitTorrent|Deluge|libtorrent)[\/ ]/i"; flowbits:set,appctrl.bittorrent; xbits:set,appctrl.bt_host,track ip_src,expire 3600; metadata:app bittorrent, stage identify, route http-client, indicator user-agent; classtype:policy-violation; sid:200000017; rev:2;)
+
+
+# ---------------------------------------------------------------------
+# 200000090/91  MONITOR: tagged BitTorrent traffic being ALLOWED (enforcement off)
+# Threshold: 1 alert per source IP per 60 s, so a running transfer logs a heartbeat.
+# ---------------------------------------------------------------------
+# v1.1: source limited to $HOME_NET (our own clients). In v1 the per-source threshold also
+# counted every REMOTE peer / DHT node as a "source", which gave 189 + 545 lines for a 2-minute
+# capture instead of one heartbeat per local host. This is logging scope only, not blocking.
+alert tcp $HOME_NET any -> any any (msg:"APPCTRL BitTorrent [MONITOR] ALLOWED (TCP) - enforcement is OFF for this host"; flowbits:isset,appctrl.bittorrent; ip.src; dataset:isnotset,bittorrent_enforce,type ip,load bittorrent_enforce.lst; threshold:type limit, track by_src, count 1, seconds 60; metadata:app bittorrent, stage monitor, action allowed; classtype:policy-violation; sid:200000090; rev:2;)
+alert udp $HOME_NET any -> any any (msg:"APPCTRL BitTorrent [MONITOR] ALLOWED (UDP) - enforcement is OFF for this host"; flowbits:isset,appctrl.bittorrent; ip.src; dataset:isnotset,bittorrent_enforce,type ip,load bittorrent_enforce.lst; threshold:type limit, track by_src, count 1, seconds 60; metadata:app bittorrent, stage monitor, action allowed; classtype:policy-violation; sid:200000091; rev:2;)
+
+# ---------------------------------------------------------------------
+# 200000098/99  ENFORCE: drop tagged BitTorrent flows for hosts in the enforce list
+# Matches on ip.src, so the enforced client's own packets are dropped (outgoing
+# handshakes, DHT queries, uTP data/ACKs, and its replies on incoming connections).
+# Kills running transfers too (R5), because the flowbit is already set on the flow.
+# FP cost: inherits the identify rules' cost.
+# ---------------------------------------------------------------------
+# 200000096/97  ENFORCE, inbound direction (v4.1, 5 Dec): also drop packets SENT TO an enforced
+# host on a tagged flow. Without this, a peer or web-seed server can still push a few KB into the
+# host before the connection stalls (measured: 254 KB in 20 s of retries while enforcing).
+drop tcp any any -> any any (msg:"APPCTRL BitTorrent [ENFORCE] BLOCKED (TCP, inbound) - packet to enforced host dropped"; flowbits:isset,appctrl.bittorrent; ip.dst; dataset:isset,bittorrent_enforce,type ip,load bittorrent_enforce.lst; metadata:app bittorrent, stage enforce, action blocked; classtype:policy-violation; sid:200000096; rev:1;)
+drop udp any any -> any any (msg:"APPCTRL BitTorrent [ENFORCE] BLOCKED (UDP, inbound) - packet to enforced host dropped"; flowbits:isset,appctrl.bittorrent; ip.dst; dataset:isset,bittorrent_enforce,type ip,load bittorrent_enforce.lst; metadata:app bittorrent, stage enforce, action blocked; classtype:policy-violation; sid:200000097; rev:1;)
+drop tcp any any -> any any (msg:"APPCTRL BitTorrent [ENFORCE] BLOCKED (TCP) - packet dropped - host is in enforce list"; flowbits:isset,appctrl.bittorrent; ip.src; dataset:isset,bittorrent_enforce,type ip,load bittorrent_enforce.lst; metadata:app bittorrent, stage enforce, action blocked; classtype:policy-violation; sid:200000098; rev:1;)
+drop udp any any -> any any (msg:"APPCTRL BitTorrent [ENFORCE] BLOCKED (UDP) - packet dropped - host is in enforce list"; flowbits:isset,appctrl.bittorrent; ip.src; dataset:isset,bittorrent_enforce,type ip,load bittorrent_enforce.lst; metadata:app bittorrent, stage enforce, action blocked; classtype:policy-violation; sid:200000099; rev:1;)

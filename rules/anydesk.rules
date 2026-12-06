@@ -1,0 +1,110 @@
+# =====================================================================
+#  AnyDesk application-control rules (v3: "identify always, enforce by dataset")
+#  Tested: Suricata 8.0.8 inline (NFQUEUE) on Kali
+#          AnyDesk 9.8.4 Windows (pcaps), 9.8.5 Windows (live, VM behind Kali),
+#          8.1.1 Linux (live)
+#  Config: rules loaded from suricata-lab.yaml (rule-files), NOT with -S
+#          (live control needs that). Create an empty anydesk_enforce.lst next to this file.
+#
+#  Design:
+#    sids 1000001-1000003 ALERT + tag the flow (flowbit appctrl.anydesk), always on.
+#    sid  1000004 DROPS every packet of a tagged flow when the source IP is in
+#    the runtime dataset "anydesk_enforce".
+#    sid  1000005 logs "[MONITOR] ALLOWED" (max 1 per host per 60 s) when it is not.
+#  Log message prefixes:  [IDENTIFY] = recognised + tagged
+#                         [MONITOR]  = allowed (enforcement off)
+#                         [ENFORCE]  = blocked (packet dropped)
+#      enforce ON : suricatasc -c "dataset-add anydesk_enforce ip <client-ip>"
+#      enforce OFF: suricatasc -c "dataset-remove anydesk_enforce ip <client-ip>"
+#    Why: a rule reload builds a new detect engine and loses flowbits, so a
+#    session that is already running can't be killed by reloading drop rules
+#    (verified). Changing data instead of rules keeps flow state, so running
+#    sessions die too (R5, verified).
+#  SIDs: local range 1000000+
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# 1000001  ALPN "anydesk/<ver>/<os>" in the TLS ClientHello
+# Matches: relay/control connections. Seen: anydesk/9.8.4/windows, anydesk/8.1.1/linux,
+#          on ports 443, 80 and 6568 (fallback rotation).
+# Why it identifies AnyDesk: the app names itself, in clear text, before encryption.
+#          Independent of DNS/SNI/IP (R3). The version is deliberately not matched.
+# FP cost: very low. Risks: ALPN rewritten by a middlebox; future ECH would hide it.
+# Timing: first client data packet, so new connections can be PREVENTED.
+# ---------------------------------------------------------------------
+alert tls any any -> any any (msg:"APPCTRL AnyDesk [IDENTIFY] relay/control channel - ALPN anydesk/ seen - flow tagged"; flow:established,to_server; content:"|16 03|"; depth:2; content:"|01|"; offset:5; depth:1; content:"anydesk/"; distance:0; fast_pattern; flowbits:set,appctrl.anydesk; metadata:app anydesk, stage identify, route relay-control, indicator alpn; classtype:policy-violation; sid:1000001; rev:3;)
+
+# ---------------------------------------------------------------------
+# 1000002  JA4 parts b+c (cipher list + extension set) of AnyDesk's TLS stack
+# Matches: EVERY route: relay (t13d3111as_/ax_...), direct LAN 7070 and NAT
+#          hole-punched direct (t13i310900_...). Windows and Linux are identical in b+c.
+# Why: this 31-cipher list + extension set appeared on no other client in the lab.
+# FP cost: MEDIUM. It's a TLS-library fingerprint; another app with the same OpenSSL
+#          build and cipher string would match. Needs a large benign-corpus test before shipping.
+# Timing: ClientHello, so it can PREVENT.
+# ---------------------------------------------------------------------
+alert tls any any -> any any (msg:"APPCTRL AnyDesk [IDENTIFY] any route - JA4 TLS fingerprint seen - flow tagged"; flow:established,to_server; ja4.hash; content:"_e8f1e7e78f70_1f22a2ca17c4"; endswith; flowbits:set,appctrl.anydesk; metadata:app anydesk, stage identify, route any, indicator ja4; classtype:policy-violation; sid:1000002; rev:3;)
+
+# ---------------------------------------------------------------------
+# 1000003  JA3 of the direct peer-to-peer ClientHello (no SNI, no ALPN)
+# Matches: direct connections (7070 and hole-punched random ports).
+#          Same hash on Windows 9.8.4 and Linux 8.1.1.
+# Why: backup for builds without JA4; covers the route where ALPN is absent.
+# FP cost: MEDIUM (library fingerprint), slightly more specific than JA4 b+c.
+# ---------------------------------------------------------------------
+alert tls any any -> any any (msg:"APPCTRL AnyDesk [IDENTIFY] direct peer-to-peer - JA3 (no SNI) seen - flow tagged"; flow:established,to_server; ja3.hash; content:"c216e752cae6f8755fd27f561d031636"; flowbits:set,appctrl.anydesk; metadata:app anydesk, stage identify, route direct-p2p, indicator ja3; classtype:policy-violation; sid:1000003; rev:3;)
+
+# ---------------------------------------------------------------------
+# 1000004  ENFORCE: drop tagged flows for clients in the enforce dataset
+# Matches: any packet of a flow tagged by 1000001-3, sent by an IP in anydesk_enforce.
+# Why: kills new AND already-running sessions without a rule reload (R5).
+# FP cost: inherits the FP cost of whichever rule set the flowbit.
+# Note: matches on ip.src, so client->server packets are dropped. That's enough:
+#       the TCP session stalls (AnyDesk shows errno_110 = ETIMEDOUT).
+# ---------------------------------------------------------------------
+drop tcp any any -> any any (msg:"APPCTRL AnyDesk [ENFORCE] BLOCKED - packet dropped - host is in enforce list"; flowbits:isset,appctrl.anydesk; ip.src; dataset:isset,anydesk_enforce,type ip,load anydesk_enforce.lst; metadata:app anydesk, stage enforce, action blocked; classtype:policy-violation; sid:1000004; rev:3;)
+
+# ---------------------------------------------------------------------
+# 1000006  ENFORCE, inbound direction (added 5 Dec)
+# Matches: packets SENT TO a host in anydesk_enforce on a flow tagged as AnyDesk.
+# Why: 1000004 drops only what the client sends. Live test 5 Dec 02:21:27
+#      (anydesk/pcaps/anydesk_live_windows_9.8.5_before_and_blocked.pcap): the session died
+#      at once, but the remote peer kept pushing 1.3 MB of screen data to the VM for 74 s
+#      (until frame 12381). This rule makes the block "no bytes" in both directions.
+# FP cost: inherits the identify rules' cost.
+# ---------------------------------------------------------------------
+drop tcp any any -> any any (msg:"APPCTRL AnyDesk [ENFORCE] BLOCKED (inbound) - packet to enforced host dropped"; flowbits:isset,appctrl.anydesk; ip.dst; dataset:isset,anydesk_enforce,type ip,load anydesk_enforce.lst; metadata:app anydesk, stage enforce, action blocked; classtype:policy-violation; sid:1000006; rev:1;)
+
+# ---------------------------------------------------------------------
+# 1000005  MONITOR: tagged AnyDesk traffic that is being ALLOWED
+# Matches: client->server packets of a tagged flow whose source IP is NOT in
+#          anydesk_enforce (enforcement is OFF for that host).
+# Why: makes monitor mode explicit in the logs. Without it, "allowed" can only be
+#      inferred from the absence of [ENFORCE] lines.
+# Noise control: threshold limits it to 1 alert per client IP per 60 s, so a running
+#      session produces a steady "still allowed" heartbeat instead of one line per packet.
+# FP cost: none of its own (alert only); inherits the tagging rules' FP cost.
+# ---------------------------------------------------------------------
+alert tcp any any -> any any (msg:"APPCTRL AnyDesk [MONITOR] ALLOWED - enforcement is OFF for this host"; flow:established,to_server; flowbits:isset,appctrl.anydesk; ip.src; dataset:isnotset,anydesk_enforce,type ip,load anydesk_enforce.lst; threshold:type limit, track by_src, count 1, seconds 60; metadata:app anydesk, stage monitor, action allowed; classtype:policy-violation; sid:1000005; rev:1;)
+
+# ---------------------------------------------------------------------
+# 1000007 / 1000008  LAN Discovery (added 5 Dec)
+# What it is: AnyDesk "Discovered" list. Clients announce themselves by UDP multicast to
+#   239.255.102.18 on ports 50001, 50002 and 50003 (AnyDesk firewall docs), and peers reply unicast.
+#   Off by default on Windows 9.8.5 (News card "Discovery - Enable now"). On in Linux 8.1.1.
+# Seen: anydesk/pcaps/anydesk_lan_discovery_vmnet8_full.pcap. Kali (Linux 8.1.1) announced on
+#   restart, and the host PC (Windows) replied unicast to Kali:50001.
+# Wire format (both clients, IP-fragmented, Suricata reassembles):
+#   off 0: 0x42 | 1-8: random | 9-12: 00 00 00 TT (01 announce, 02 reply) |
+#   13-16: body length (= payload - 17) | 17-20: 59 e9 00 03 (identical in both clients)
+# Why it identifies AnyDesk: fixed byte at 0, zero bytes at 9-11 and a 4-byte constant at 17.
+#   That's about 64 fixed bits, so a random match is negligible. NO port or IP in the rule.
+# Is it a route? No. It only LISTS devices. A session started from the list is the normal
+#   direct TLS connection (7070), which rules 1000002/1000003 + 1000004/1000006 block. 1000008 drops
+#   discovery for enforced hosts too, so they don't even appear in other users' lists.
+# FP cost: very low. Verified only on 2 clients (8.1.1 Linux, Windows host), so other versions
+#   may differ (an update could change the header).
+# ---------------------------------------------------------------------
+alert udp any any -> any any (msg:"APPCTRL AnyDesk [IDENTIFY] LAN discovery - announce/reply header 0x42 .. 59e90003"; dsize:>20; content:"|42|"; depth:1; content:"|00 00 00|"; offset:9; depth:3; content:"|59 e9 00 03|"; offset:17; depth:4; fast_pattern; flowbits:set,appctrl.anydesk; metadata:app anydesk, stage identify, route lan-discovery, indicator discovery-header; classtype:policy-violation; sid:1000007; rev:1;)
+drop udp any any -> any any (msg:"APPCTRL AnyDesk [ENFORCE] BLOCKED - LAN discovery from enforced host"; dsize:>20; content:"|42|"; depth:1; content:"|00 00 00|"; offset:9; depth:3; content:"|59 e9 00 03|"; offset:17; depth:4; fast_pattern; ip.src; dataset:isset,anydesk_enforce,type ip,load anydesk_enforce.lst; metadata:app anydesk, stage enforce, action blocked; classtype:policy-violation; sid:1000008; rev:1;)
