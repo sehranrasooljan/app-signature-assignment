@@ -16,21 +16,38 @@ Sehran Rasool Jan · Applications: **AnyDesk** and **BitTorrent (qBittorrent 5.3
 ## Lab
 Windows 11 VM (10.10.10.2) → Kali Linux gateway (10.10.10.1) running **Suricata 8.0.8 inline** → internet. The VM's only network path is through Kali. Also tested: AnyDesk 8.1.1 on Linux and AnyDesk 9.8.4 captures.
 
-## Deploying (Kali)
-```bash
-# routing + inline queue
-sudo sysctl -w net.ipv4.ip_forward=1
-sudo iptables -t nat -A POSTROUTING -s 10.10.10.0/24 -o eth0 -j MASQUERADE
-sudo iptables -I FORWARD -j NFQUEUE --queue-num 0 --queue-bypass
-# suricata-lab.yaml loads rules/anydesk.rules + rules/bittorrent.rules via rule-files
-# (put an empty anydesk_enforce.lst / bittorrent_enforce.lst next to each rules file)
-sudo suricata -c suricata-lab.yaml -q 0 -k none -l live_logs/ -D --pidfile /var/run/suricata-lab.pid
+## About the rules files
+Lines starting with `#` are comments. Suricata ignores them. I wrote them so a reader can see what each rule matches, why, and what it could hit by mistake. The working rules are the lines starting with `alert` or `drop`: **8 in `anydesk.rules`** and **21 in `bittorrent.rules`**. Each one sits right under its explanation.
 
-# enforcement on / off per client (no rule reload; running sessions are cut)
+## Reproducing the setup
+
+**You need:** a Linux box (I used Kali) with Suricata 8 and two network cards, plus a client machine (Windows or Linux) whose only route to the internet is that box. In my lab the client sits on `eth1` (10.10.10.0/24) and the internet is on `eth0`.
+
+**1. Install and start** (from the repo root on the Linux box):
+```bash
+sudo apt install suricata        # Suricata 8.x
+sudo bash deployment/setup.sh eth1 eth0 10.10.10.0/24
+```
+The script copies the rules and two empty block lists to `/etc/suricata/appctrl/`, turns on routing and NAT, sends forwarded traffic to Suricata (NFQUEUE), checks that the rules load, and starts Suricata inline. At this point the apps are only recognised and logged. Nothing is blocked yet.
+
+**2. On the client**, set the gateway to the Linux box (10.10.10.1 in my lab), then open AnyDesk or a torrent. `/var/log/suricata-lab/fast.log` shows `[IDENTIFY]` and `[MONITOR] ALLOWED` lines.
+
+**3. Block the client**, with no restart. Sessions that are already open get cut too:
+```bash
 sudo suricatasc -c "dataset-add anydesk_enforce ip 10.10.10.2"
 sudo suricatasc -c "dataset-add bittorrent_enforce ip 10.10.10.2"
-sudo suricatasc -c "dataset-remove anydesk_enforce ip 10.10.10.2"
 ```
-Logs: `[IDENTIFY]` = recognised, `[MONITOR] ALLOWED` = recognised while enforcement is off, `[ENFORCE] BLOCKED` = dropped (`[Drop]` in fast.log).
+AnyDesk disconnects and qBittorrent drops to 0 B/s. `fast.log` now shows `[Drop] ... [ENFORCE] BLOCKED`. Normal browsing keeps working.
 
-Offline check of a capture: `suricata -c suricata-lab.yaml -r captures/<file> -S rules/<file>.rules -k none -l /tmp/out/` (offline mode reports `[wDrop]`, "would drop").
+**4. Unblock:**
+```bash
+sudo suricatasc -c "dataset-remove anydesk_enforce ip 10.10.10.2"
+sudo suricatasc -c "dataset-remove bittorrent_enforce ip 10.10.10.2"
+```
+
+**Without a lab:** replay a capture through the rules.
+```bash
+suricata -c deployment/suricata-lab.yaml -r captures/AD1_win984_relay_and_direct_before.pcapng -S rules/anydesk.rules -k none -l /tmp/out/
+cat /tmp/out/fast.log
+```
+With an empty block list, the replay shows the `[IDENTIFY]` and `[MONITOR]` lines. To see the drop rules fire as well, put the client's IP (one per line, e.g. `192.168.1.11` for AD1) in `rules/anydesk_enforce.lst` and run it again. In replay mode Suricata writes `[wDrop]` ("would drop") instead of `[Drop]`.

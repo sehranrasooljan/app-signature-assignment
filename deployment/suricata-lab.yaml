@@ -2336,11 +2336,11 @@ napatech:
 ## Configure Suricata to load Suricata-Update managed rules.
 ##
 
-default-rule-path: /home/kali/Downloads/Assignment
+default-rule-path: /etc/suricata/appctrl
 
 rule-files:
-  - anydesk/rules/anydesk.rules
-  - bittorrent/rules/bittorrent.rules
+  - anydesk.rules
+  - bittorrent.rules
 
 ##
 ## Auxiliary configuration files.

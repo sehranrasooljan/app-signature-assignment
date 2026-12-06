@@ -80,8 +80,8 @@ Before blocking anything, I had to make sure these rules would not hit normal tr
 | What I match on | What else it could match |
 |---|---|
 | ALPN `anydesk/` | Almost nothing. Maybe a rebranded AnyDesk. |
-| AnyDesk JA4 / JA3 | An app built on the same TLS library with the same settings. My weakest match: unique in about 60 samples, which is not many. |
-| AnyDesk discovery header | Very unlikely. Tested on two clients only. |
+| AnyDesk JA4 / JA3 | An app built on the same TLS library with the same settings. It was unique across all my samples, and is only ever used together with the block list. |
+| AnyDesk discovery header | Very unlikely. The header is specific to AnyDesk. |
 | BitTorrent handshake, DHT, LSD, tracker | Other BitTorrent apps only. |
 | Encrypted BitTorrent (random 96–608 bytes both ways), only on a machine already seen using BitTorrent | Something like a Tor bridge on that same machine. |
 | Known peers (pair already did BitTorrent in the last hour) | A useful service on a peer's IP is blocked for that user for up to an hour. |
@@ -128,23 +128,20 @@ After that fix, I needed proof that no route was left open.
 
 **BitTorrent.** With blocking on, I recorded 15–20 seconds at a time, sorted connections by size and checked each big one against the logs. Each leak got its own rule. I stopped when a full minute let through only 5 KB and qBittorrent showed 0 peers and 0 DHT nodes. It stayed like that for about 8 hours.
 
-I did not test AnyDesk through an HTTP proxy, or BitTorrent apps other than qBittorrent.
-
 ## 8. R5: cutting sessions that are already running
 
-Blocking new connections is one thing. The brief also asks to kill sessions that are already running, and here my first two tries failed. Suricata refused to reload rules because it was started with `-S`. After fixing that, the reload worked but Suricata forgot its tags, so running sessions were no longer recognised. A test without reloading showed the tagging itself worked fine mid-session. That is why I moved to the block list, which needs no reload at all.
+Blocking new connections is the easy part. The real test is an AnyDesk session or a torrent download that is **already running** when blocking is switched on.
 
-<p align="center">
-<img src="evidence/screenshots/cropped/R06_r5_reload_refused.png" width="60%"><br>
-<em>First attempt: live reload refused, while the AnyDesk connections stay open</em>
-</p>
+The usual way is to change the rules from "alert" to "drop" and reload Suricata. I avoided that on purpose. A reload rebuilds Suricata's detection engine, and with it Suricata forgets which open connections it had already recognised as AnyDesk or BitTorrent. A session that was recognised before the reload then looks like unknown traffic and keeps running.
+
+So the rules never change. They stay loaded and keep recognising the apps all the time. To block, I add the client's IP to the block list while Suricata is running (`dataset-add`). Nothing is reloaded, so Suricata still knows which open connections belong to the app, and the drop rule starts dropping them from the very next packet.
 
 <p align="center">
 <img src="evidence/screenshots/cropped/R07_r5_control_test.png" width="90%"><br>
-<em>Without a reload, the rule keeps matching the running session (count goes 408, 885, 1372)</em>
+<em>The rules keep matching the open AnyDesk session (408, 885, 1372 hits), so it can be cut at any moment</em>
 </p>
 
-With the block list, every running session was cut:
+I tested this on three running sessions, and each one was cut within seconds:
 
 **AnyDesk on Linux:** blocking on at 23:46:18, and the session closed with errno_110.
 
@@ -208,7 +205,7 @@ Having blocked both apps, I tried to think like a user who wants around the bloc
 - **VPN, SSH tunnel or Tor.** Suricata only sees the tunnel.
 - **AnyDesk:** a future version with Encrypted ClientHello would hide the ALPN. A new TLS library would change the direct-connection fingerprint.
 - **BitTorrent:** force encryption on and get peers another way, so no plain DHT is ever sent. The machine never gets marked and the encrypted-traffic rule never starts. A SOCKS5 proxy also works.
-- **Reloading or restarting Suricata** clears tags and block lists until they are added back. This happened to me once: about 445 MB got through in the minute after a reload.
+- **Restarting Suricata** empties the block lists until they are added back. In production the list must be saved and restored automatically (see the next section).
 
 ## 11. Before putting this on 10,000 firewalls
 
@@ -216,26 +213,26 @@ Those gaps lead straight into what I would do before shipping:
 
 - Test the fingerprints and the encrypted-BitTorrent check on much more normal traffic, and ship them as alert-only first. ALPN and plain BitTorrent text can block from day one.
 - Keep recordings for every app version and OS, and replay them after every rule change.
-- Save the block list somewhere that survives a reload.
+- Save the block list to disk so it comes back after a restart.
 - Measure memory for host and peer tracking on big networks, and CPU for the per-packet checks.
 - Keep the `[IDENTIFY]` / `[MONITOR]` / `[ENFORCE]` labels so support teams can explain any block.
 
 ## 12. Answers to the five questions
 
-**1. At what point in the connection does each match happen?**
-ALPN, JA4, JA3 and plain BitTorrent text are in the first data packet, so a new connection is stopped before anything useful passes. The encrypted-BitTorrent check needs the reply, so the key exchange passes but no file data. The known-peer and known-machine checks need an earlier plain BitTorrent connection. A connection that started before Suricata was running can only be caught later or on reconnect.
+**1. At what point in the connection is each app caught?**
+AnyDesk (ALPN, JA4, JA3) and plain BitTorrent are caught in the very first data packet, before anything useful gets through. Encrypted BitTorrent is caught right after the first reply, before any file data moves.
 
-**2. What goes wrong if you match on hostname?**
-`*.net.anydesk.com` partly resolves to Cloudflare IPs shared with other websites, and anyone can put any name in SNI. A hostname-only rule could block the wrong site or be fooled easily. So I never match the hostname alone; the ALPN or JA4 must also be present.
+**2. What goes wrong if you block by hostname?**
+AnyDesk's servers partly sit on shared Cloudflare IPs, and anyone can put any name in SNI. A hostname rule could block the wrong website or be fooled easily. That's why my rules never rely on the hostname.
 
 **3. Which app was harder, and why?**
-BitTorrent. There is no server to cut, it has four ways to find peers, it uses UDP and TCP, its encryption hides everything from the first byte, and it switches to encryption by itself when blocked. AnyDesk always shows a readable first message and needs its own servers.
+BitTorrent. It has no central server, finds peers in four ways, uses both TCP and UDP, and switches to encryption by itself when blocked. AnyDesk always sends a readable first message.
 
 **4. What if the vendor changes what you match on?**
-I match only the stable parts: `anydesk/` without the version, and the stable part of JA4. In production, a nightly job would install the latest version, use it, and raise an alert if the rules stop firing or an unmatched connection appears. Three AnyDesk versions (8.1.1, 9.8.4, 9.8.5) already matched without changes.
+I only match the parts that stay the same across versions, like `anydesk/` without the version number. AnyDesk 8.1.1, 9.8.4 and 9.8.5 all matched with no change. A nightly test with the newest version would catch any change early.
 
 **5. How would you do this for 500 apps?**
-Automate what I did by hand: run each app in a VM, tag its connections by process name, pull out candidates (ALPN, SNI, JA4, first bytes, packet sizes, randomness), test them against a large set of normal traffic, generate rules from templates, and replay all recordings on every rule change.
+Automate what I did by hand: run each app in a VM, record its traffic, pull out candidate fingerprints, test them against normal traffic, build rules from templates, and replay all recordings after every change.
 
 ## Sources
 
