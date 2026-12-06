@@ -8,7 +8,7 @@ Sehran Rasool Jan · Applications: **AnyDesk** and **BitTorrent (qBittorrent 5.3
 |---|---|
 | **D1: rules** | `rules/anydesk.rules` (SIDs 1000001–1000008), `rules/bittorrent.rules` (SIDs 200000001–200000099). Every rule is commented with what it matches, why it identifies the application, and its false-positive cost. |
 | **D2: packet captures** | `captures/`. The frame numbers and display filters for every claim are in **`CAPTURES.md`**. |
-| **D3: video** | VIDEO LINK: _add the unlisted YouTube / Drive link here_ |
+| **D3: video** | VIDEO LINK: [Drive link here_]([url](https://drive.google.com/drive/folders/1vXVl4SwicdSDwRF7Byr71qb43t6ODKJm?usp=drive_link)) |
 | **D4: write-up** | **`WRITEUP.md`** |
 | Supporting evidence | `evidence/screenshots/` (screenshots referenced in the lab report), `supporting/LAB_REPORT_detailed.docx` (scenario-by-scenario lab report) |
 | Deployment | `deployment/suricata-lab.yaml` and the steps below |
