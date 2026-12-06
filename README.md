@@ -2,7 +2,7 @@
 
 Sehran Rasool Jan · Applications: **AnyDesk** and **BitTorrent (qBittorrent 5.3.0)** · both completed
 
-## Contents (deliverables from §5)
+## Contents (the four deliverables asked for in the brief)
 
 | Deliverable | Location |
 |---|---|
