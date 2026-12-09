@@ -236,4 +236,4 @@ Automate what I did by hand: run each app in a VM, record its traffic, pull out 
 
 ## Sources
 
-The rules are my own, tested on my own recordings and live traffic. I did not copy any ruleset. I read the Suricata documentation (datasets, xbits, entropy, stream keywords), the MSE description at jwodder.github.io/kbits/posts/bt-encrypt, AnyDesk's firewall documentation, Palo Alto's knowledge base article on blocking BitTorrent, and Fortinet's notes on its BitTorrent IP list. I used Claude (Anthropic) to help with commands, research and writing. I checked every number in the lab myself and can explain every rule.
+The rules are my own, tested on my own recordings and live traffic. I did not copy any ruleset. I read the Suricata documentation (datasets, xbits, entropy, stream keywords), the MSE description at jwodder.github.io/kbits/posts/bt-encrypt, AnyDesk's firewall documentation, Palo Alto's knowledge base article on blocking BitTorrent, and Fortinet's notes on its BitTorrent IP list. I used Claude (Anthropic) to help with commands, research and writing. I checked every number in the lab myself.
